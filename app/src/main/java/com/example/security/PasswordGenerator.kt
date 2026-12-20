@@ -16,14 +16,40 @@ object PasswordGenerator {
     private const val SYMBOLS = "!@#$%^&*()-_=+[]{}|;:,.<>?"
     private const val AMBIGUOUS = "il1Lo0O"
 
-    // Diccionario de palabras seguras en español e inglés para passphrases
+    // Diccionario de 256 palabras (8 bits de entropía por palabra).
     private val PASSPHRASE_WORDS = listOf(
         "bosque", "delta", "galaxia", "aurora", "halcon", "zenit", "orion", "cripta",
         "oceano", "trueno", "prisma", "bambu", "cometa", "sombra", "cuarzo", "volcan",
         "espejo", "pulso", "orbita", "selva", "vortice", "antorcha", "estigma", "abismo",
-        "horizonte", "quimera", "solsticio", "nebulosa", "centella", "cascada", "bastion",
-        "matrix", "titan", "cyber", "shield", "nexus", "vertex", "vector", "signal",
-        "beacon", "canyon", "glacier", "phoenix", "falcon", "quantum", "solaris", "shadow"
+        "horizonte", "quimera", "solsticio", "nebulosa", "centella", "cascada", "bastion", "matrix",
+        "titan", "cyber", "shield", "nexus", "vertex", "vector", "signal", "beacon",
+        "canyon", "glacier", "phoenix", "falcon", "quantum", "solaris", "shadow", "aguila",
+        "alce", "aldea", "alfil", "algodao", "almendra", "alondra", "ambar", "ancla",
+        "anillo", "antena", "arbol", "arco", "arena", "arpa", "arroyo", "asfalto",
+        "atomo", "avalancha", "avion", "azahar", "azotea", "balsa", "ballena", "banco",
+        "bandada", "barco", "barranco", "basalto", "baya", "berilo", "beso", "biblioteca",
+        "bisonte", "blanco", "bloque", "bobina", "bodega", "boina", "bolso", "bombilla",
+        "bonsai", "borrasca", "botanica", "brasa", "bravo", "brisa", "broche", "brujula",
+        "buho", "buitre", "burbuja", "cabana", "cabra", "cacao", "cactus", "cadena",
+        "cafe", "caja", "cala", "caldera", "callejon", "calma", "camello", "camino",
+        "campana", "campo", "canal", "canario", "candado", "canela", "canoa", "cantera",
+        "canto", "capitan", "capullo", "caracol", "carbon", "careta", "carpa", "carril",
+        "castillo", "catedral", "cauce", "cebada", "cedro", "celeste", "ceniza", "cepillo",
+        "cera", "cereza", "cerro", "cesta", "chaleco", "chapa", "charco", "chimenea",
+        "chispa", "chopo", "ciclon", "cielo", "ciervo", "cigarra", "cima", "cipres",
+        "circo", "ciruela", "cisne", "ciudad", "clavel", "clavo", "cobija", "cobre",
+        "cohete", "colina", "collar", "colmena", "comino", "compas", "concha", "condor",
+        "conejo", "coral", "coraza", "corcho", "cordel", "corneta", "corona", "corriente",
+        "cosecha", "costa", "coyote", "cresta", "cristal", "cromo", "cronica", "cruce",
+        "cuaderno", "cuenca", "cuerda", "cuervo", "cumbre", "cupula", "curcuma", "dama",
+        "danza", "dardo", "delfin", "denso", "desierto", "destello", "diamante", "diana",
+        "dibujo", "diente", "dique", "disco", "diseno", "dista", "duna", "durazno",
+        "ebano", "eclipse", "eco", "edificio", "elefante", "elipse", "elmo", "embalse",
+        "emisora", "encina", "enebro", "enjambre", "enlace", "ensenada", "entrada", "envase",
+        "epoca", "equipo", "era", "erizo", "escalera", "escama", "escarcha", "escoba",
+        "escudo", "esfera", "esmeralda", "espada", "espiga", "espina", "esponja", "esquina",
+        "establo", "estadio", "estanque", "estrella", "estribo", "estuario", "eterno", "eucalipto",
+        "falda", "faro", "farola", "fauna", "felino", "feria", "fermata", "festival"
     )
 
     data class GeneratorConfig(
@@ -109,8 +135,11 @@ object PasswordGenerator {
         return passwordChars.joinToString("")
     }
 
-    fun generatePassphrase(wordCount: Int = 4, separator: String = "-", includeNumber: Boolean = true): String {
-        val selectedWords = (1..wordCount).map {
+    fun generatePassphrase(wordCount: Int = 6, separator: String = "-", includeNumber: Boolean = true): String {
+        // Mínimo 6 palabras de un diccionario de 256: ~48 bits, más el número
+        // aleatorio. Con 4 palabras de 48 el total era de solo ~28 bits.
+        val effectiveWordCount = wordCount.coerceAtLeast(6)
+        val selectedWords = (1..effectiveWordCount).map {
             PASSPHRASE_WORDS[secureRandom.nextInt(PASSPHRASE_WORDS.size)].replaceFirstChar { char ->
                 char.uppercase()
             }

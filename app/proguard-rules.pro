@@ -1,21 +1,15 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# LogitPass: reglas de ofuscación/minificación de la versión release.
+# Las librerías (Compose, Room, coroutines, biometría) aportan sus propias
+# reglas de consumidor; aquí solo se protege lo propio que se accede por
+# reflexión o desde el manifiesto.
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Servicio y actividad de autorrelleno referenciados desde el manifiesto.
+-keep class com.example.autofill.LogitAutofillService { *; }
+-keep class com.example.autofill.AutofillPickerActivity { *; }
+-keep class com.example.MainActivity { *; }
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Entidades y DAO de Room (la generación de código ya emite keeps, esto es cinturón y tirantes).
+-keep class com.example.data.local.** { *; }
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Sin nombres de fichero ni líneas en trazas de la versión publicada.
+-renamesourcefileattribute SourceFile

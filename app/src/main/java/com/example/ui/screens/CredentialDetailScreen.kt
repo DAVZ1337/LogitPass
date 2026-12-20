@@ -352,7 +352,7 @@ fun CredentialDetailScreen(
                                 val target = if (url.startsWith("http://") || url.startsWith("https://")) url else "https://$url"
                                 context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
                             } catch (e: Exception) {
-                                e.printStackTrace()
+                                // Sin navegador disponible: no hacer nada.
                             }
                         }) {
                             Icon(imageVector = Icons.Default.OpenInBrowser, contentDescription = "Abrir en navegador")

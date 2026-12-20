@@ -24,7 +24,11 @@ abstract class VaultDatabase : RoomDatabase() {
                     context.applicationContext,
                     VaultDatabase::class.java,
                     "logitpass_vault.db"
-                ).fallbackToDestructiveMigration().build()
+                )
+                    // Sin fallbackToDestructiveMigration: una futura subida de
+                    // versión de esquema sin migración debe fallar de forma
+                    // visible, nunca borrar la bóveda entera en silencio.
+                    .build()
                 INSTANCE = instance
                 instance
             }

@@ -1,5 +1,6 @@
 package com.example.data
 
+import android.util.Base64
 import com.example.data.local.CredentialDao
 import com.example.data.local.CredentialEntity
 import com.example.model.Credential
@@ -50,9 +51,10 @@ class VaultRepository(
         if (!cryptoManager.isUnlocked) return@withContext null
         val entity = dao.getCredentialById(id) ?: return@withContext null
         try {
-            decryptEntity(entity)
+            decryptEntityStrict(entity)
         } catch (e: Exception) {
-            e.printStackTrace()
+            // Credencial corrupta o clave distinta: se devuelve null en vez de
+            // una credencial con campos vacíos que al guardar sobrescribiría datos.
             null
         }
     }
@@ -88,46 +90,140 @@ class VaultRepository(
         dao.setFavorite(id, isFavorite)
     }
 
-    suspend fun exportVaultJson(): String = withContext(Dispatchers.IO) {
+    /**
+     * Exportación cifrada real de la bóveda.
+     *
+     * Formato v2: sobre JSON con KDF (PBKDF2WithHmacSHA256, 600.000
+     * iteraciones, salt aleatorio) y carga útil AES-256-GCM cifrada con una
+     * clave derivada de [exportPassword]. Sin esa contraseña el fichero no
+     * revela ninguna credencial, y puede importarse en otra bóveda/dispositivo
+     * con [importVaultJson]. Antes esta función devolvía siempre una lista
+     * vacía, lo que hacía perder datos a quien confiara en la exportación.
+     */
+    suspend fun exportVaultJson(exportPassword: String): String = withContext(Dispatchers.IO) {
         if (!cryptoManager.isUnlocked) throw IllegalStateException("Bóveda bloqueada")
-        val entities = dao.getAllCredentials()
-        // We will collect the latest once
-        val root = JSONObject()
-        root.put("version", 1)
-        root.put("app", "LogitPass")
-        root.put("exportedAt", System.currentTimeMillis())
-        val array = JSONArray()
+        require(exportPassword.length >= CryptoManager.MIN_MASTER_PASSWORD_LENGTH) {
+            "La contraseña de exportación debe tener al menos ${CryptoManager.MIN_MASTER_PASSWORD_LENGTH} caracteres"
+        }
 
-        // Fetch direct list from DB
-        // Let's get entities through map
-        val list = mutableListOf<Credential>()
-        // We can query all directly
-        // Let's create JSON
-        root.put("credentials", array)
-        root.toString(2)
+        val credentials = dao.getAllCredentialsList().map { decryptEntityStrict(it) }
+        val payload = JSONObject().apply {
+            put("version", 2)
+            put("app", "LogitPass")
+            put("exportedAt", System.currentTimeMillis())
+            val array = JSONArray()
+            for (cred in credentials) {
+                array.put(JSONObject().apply {
+                    put("id", cred.id)
+                    put("title", cred.title)
+                    put("username", cred.username)
+                    put("password", cred.password)
+                    put("url", cred.url)
+                    put("notes", cred.notes)
+                    put("totpSecret", cred.totpSecret)
+                    put("category", cred.category.id)
+                    put("isFavorite", cred.isFavorite)
+                    put("createdAt", cred.createdAt)
+                    put("updatedAt", cred.updatedAt)
+                })
+            }
+            put("credentials", array)
+        }
+
+        val salt = cryptoManager.generateSalt()
+        val exportKey = cryptoManager.deriveKeyWithSalt(
+            exportPassword, salt, CryptoManager.ITERATION_COUNT
+        )
+        val encryptedPayload = cryptoManager.encryptStringWithKey(payload.toString(), exportKey)
+
+        JSONObject().apply {
+            put("app", "LogitPass")
+            put("version", 2)
+            put("encrypted", true)
+            put("kdf", "PBKDF2WithHmacSHA256")
+            put("iterations", CryptoManager.ITERATION_COUNT)
+            put("salt", Base64.encodeToString(salt, Base64.NO_WRAP))
+            put("payload", encryptedPayload)
+        }.toString(2)
     }
 
+    /**
+     * Importa una exportación v2 cifrada en la bóveda desbloqueada actual.
+     * Todo se descifra y valida antes de escribir nada; la inserción es una
+     * única operación transaccional de Room. Devuelve cuántas credenciales
+     * se importaron. Si la contraseña es incorrecta o el fichero está
+     * corrupto, lanza excepción sin tocar la bóveda.
+     */
+    suspend fun importVaultJson(exportJson: String, exportPassword: String): Int =
+        withContext(Dispatchers.IO) {
+            if (!cryptoManager.isUnlocked) throw IllegalStateException("Bóveda bloqueada")
+
+            val root = JSONObject(exportJson)
+            require(root.optString("app") == "LogitPass" && root.optBoolean("encrypted")) {
+                "Fichero de exportación no reconocido"
+            }
+            val iterations = root.optInt("iterations", CryptoManager.ITERATION_COUNT)
+            require(iterations in 100_000..2_000_000) { "Parámetros de exportación no válidos" }
+            val salt = Base64.decode(root.getString("salt"), Base64.NO_WRAP)
+            val exportKey = cryptoManager.deriveKeyWithSalt(exportPassword, salt, iterations)
+            // Lanza SecurityException si la contraseña no es correcta (tag GCM).
+            val payloadJson = cryptoManager.decryptStringWithKey(root.getString("payload"), exportKey)
+            val payload = JSONObject(payloadJson)
+            val array = payload.getJSONArray("credentials")
+
+            val now = System.currentTimeMillis()
+            val entities = (0 until array.length()).map { i ->
+                val obj = array.getJSONObject(i)
+                val title = obj.optString("title")
+                require(title.isNotBlank()) { "Credencial importada sin título" }
+                CredentialEntity(
+                    id = obj.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
+                    encryptedTitle = cryptoManager.encryptString(title),
+                    encryptedUsername = cryptoManager.encryptString(obj.optString("username")),
+                    encryptedPassword = cryptoManager.encryptString(obj.optString("password")),
+                    encryptedUrl = cryptoManager.encryptString(obj.optString("url")),
+                    encryptedNotes = cryptoManager.encryptString(obj.optString("notes")),
+                    encryptedTotpSecret = cryptoManager.encryptString(obj.optString("totpSecret")),
+                    category = CredentialCategory.fromId(obj.optString("category")).id,
+                    isFavorite = obj.optBoolean("isFavorite"),
+                    createdAt = obj.optLong("createdAt", now),
+                    updatedAt = now
+                )
+            }
+
+            if (entities.isNotEmpty()) {
+                dao.insertAll(entities)
+            }
+            entities.size
+        }
+
+    /**
+     * Recifra todas las credenciales de [oldKey] a [newKey].
+     *
+     * Estricto y atómico: primero se descifra y recifra todo en memoria; si
+     * cualquier campo no descifra con la clave antigua se lanza excepción
+     * sin haber escrito nada (antes esos campos se guardaban como "" y se
+     * perdían). La escritura es un único insertAll transaccional de Room.
+     */
     suspend fun reencryptAllCredentials(
         oldKey: javax.crypto.SecretKey,
         newKey: javax.crypto.SecretKey
     ) = withContext(Dispatchers.IO) {
         val entities = dao.getAllCredentialsList()
+        val now = System.currentTimeMillis()
         val reencryptedList = entities.map { entity ->
-            val title = try { cryptoManager.decryptStringWithKey(entity.encryptedTitle, oldKey) } catch (e: Exception) { "" }
-            val username = try { cryptoManager.decryptStringWithKey(entity.encryptedUsername, oldKey) } catch (e: Exception) { "" }
-            val password = try { cryptoManager.decryptStringWithKey(entity.encryptedPassword, oldKey) } catch (e: Exception) { "" }
-            val url = try { cryptoManager.decryptStringWithKey(entity.encryptedUrl, oldKey) } catch (e: Exception) { "" }
-            val notes = try { cryptoManager.decryptStringWithKey(entity.encryptedNotes, oldKey) } catch (e: Exception) { "" }
-            val totp = try { cryptoManager.decryptStringWithKey(entity.encryptedTotpSecret, oldKey) } catch (e: Exception) { "" }
-
+            fun recrypt(cipherText: String): String {
+                val plain = cryptoManager.decryptStringWithKey(cipherText, oldKey)
+                return cryptoManager.encryptStringWithKey(plain, newKey)
+            }
             entity.copy(
-                encryptedTitle = cryptoManager.encryptStringWithKey(title, newKey),
-                encryptedUsername = cryptoManager.encryptStringWithKey(username, newKey),
-                encryptedPassword = cryptoManager.encryptStringWithKey(password, newKey),
-                encryptedUrl = cryptoManager.encryptStringWithKey(url, newKey),
-                encryptedNotes = cryptoManager.encryptStringWithKey(notes, newKey),
-                encryptedTotpSecret = cryptoManager.encryptStringWithKey(totp, newKey),
-                updatedAt = System.currentTimeMillis()
+                encryptedTitle = recrypt(entity.encryptedTitle),
+                encryptedUsername = recrypt(entity.encryptedUsername),
+                encryptedPassword = recrypt(entity.encryptedPassword),
+                encryptedUrl = recrypt(entity.encryptedUrl),
+                encryptedNotes = recrypt(entity.encryptedNotes),
+                encryptedTotpSecret = recrypt(entity.encryptedTotpSecret),
+                updatedAt = now
             )
         }
         if (reencryptedList.isNotEmpty()) {
@@ -135,22 +231,52 @@ class VaultRepository(
         }
     }
 
+    /**
+     * Comprueba si las credenciales guardadas descifran con la clave de sesión
+     * actual. Sirve para detectar una rotación interrumpida: bóveda vacía o
+     * todo descifrable devuelve true.
+     */
+    suspend fun credentialsDecryptableWithSessionKey(): Boolean = withContext(Dispatchers.IO) {
+        if (!cryptoManager.isUnlocked) return@withContext false
+        val entities = dao.getAllCredentialsList()
+        entities.all { entity ->
+            try {
+                decryptEntityStrict(entity)
+                true
+            } catch (e: Exception) {
+                false
+            }
+        }
+    }
+
+    /** Descifrado para listados: un campo corrupto se muestra vacío, sin tocar datos. */
     fun decryptEntity(entity: CredentialEntity): Credential {
         val title = safeDecrypt(entity.encryptedTitle).ifBlank { "Cuenta sin título" }
-        val username = safeDecrypt(entity.encryptedUsername)
-        val password = safeDecrypt(entity.encryptedPassword)
-        val url = safeDecrypt(entity.encryptedUrl)
-        val notes = safeDecrypt(entity.encryptedNotes)
-        val totp = safeDecrypt(entity.encryptedTotpSecret)
-
         return Credential(
             id = entity.id,
             title = title,
-            username = username,
-            password = password,
-            url = url,
-            notes = notes,
-            totpSecret = totp,
+            username = safeDecrypt(entity.encryptedUsername),
+            password = safeDecrypt(entity.encryptedPassword),
+            url = safeDecrypt(entity.encryptedUrl),
+            notes = safeDecrypt(entity.encryptedNotes),
+            totpSecret = safeDecrypt(entity.encryptedTotpSecret),
+            category = CredentialCategory.fromId(entity.category),
+            isFavorite = entity.isFavorite,
+            createdAt = entity.createdAt,
+            updatedAt = entity.updatedAt
+        )
+    }
+
+    /** Descifrado estricto: cualquier fallo lanza excepción. */
+    fun decryptEntityStrict(entity: CredentialEntity): Credential {
+        return Credential(
+            id = entity.id,
+            title = cryptoManager.decryptString(entity.encryptedTitle),
+            username = cryptoManager.decryptString(entity.encryptedUsername),
+            password = cryptoManager.decryptString(entity.encryptedPassword),
+            url = cryptoManager.decryptString(entity.encryptedUrl),
+            notes = cryptoManager.decryptString(entity.encryptedNotes),
+            totpSecret = cryptoManager.decryptString(entity.encryptedTotpSecret),
             category = CredentialCategory.fromId(entity.category),
             isFavorite = entity.isFavorite,
             createdAt = entity.createdAt,

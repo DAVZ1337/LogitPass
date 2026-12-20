@@ -163,7 +163,7 @@ fun SettingsScreen(
                                     try {
                                         context.startActivity(Intent(Settings.ACTION_SETTINGS))
                                     } catch (ex: Exception) {
-                                        ex.printStackTrace()
+                                        // Sin ajustes disponibles: no hacer nada.
                                     }
                                 }
                             }
@@ -227,7 +227,24 @@ fun SettingsScreen(
                         }
                         Switch(
                             checked = isBiometricEnabled,
-                            onCheckedChange = { viewModel.toggleBiometricSetting(it) },
+                            onCheckedChange = { checked ->
+                                if (checked) {
+                                    // La clave Keystore que envuelve la clave maestra
+                                    // exige autenticación reciente: pedirla antes de activar.
+                                    val activity = context as? androidx.fragment.app.FragmentActivity
+                                    if (activity != null) {
+                                        com.example.security.BiometricHelper.showBiometricPrompt(
+                                            activity = activity,
+                                            onSuccess = { viewModel.toggleBiometricSetting(true) },
+                                            onError = { viewModel.toggleBiometricSetting(false) }
+                                        )
+                                    } else {
+                                        viewModel.toggleBiometricSetting(true)
+                                    }
+                                } else {
+                                    viewModel.toggleBiometricSetting(false)
+                                }
+                            },
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor = EmeraldSecurity,
                                 checkedTrackColor = EmeraldSecurity.copy(alpha = 0.4f)

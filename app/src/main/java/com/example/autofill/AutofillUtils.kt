@@ -147,3 +147,77 @@ object AutofillUtils {
         )
     }
 }
+
+/**
+ * Coincidencia estricta entre una credencial guardada y la app/dominio que
+ * pide autorrelleno.
+ *
+ * Antes se sugerían las primeras credenciales aunque nada coincidiera y el
+ * emparejamiento era por subcadenas, lo que podía entregar una contraseña a
+ * la app equivocada. Ahora solo hay sugerencia directa si:
+ * - el dominio web coincide con el host de la URL guardada (igual o
+ *   subdominio en cualquier sentido), o
+ * - el paquete de la app empieza por el dominio invertido de la URL
+ *   guardada (p. ej. github.com -> com.github.*), o
+ * - el título normalizado coincide exactamente con un segmento no genérico
+ *   del paquete (p. ej. título "GitHub" y paquete com.github.android).
+ * Si nada coincide, el usuario puede abrir el selector y elegir a mano.
+ */
+object AutofillMatcher {
+
+    private val GENERIC_SEGMENTS = setOf(
+        "com", "org", "net", "io", "app", "android", "mobile", "client",
+        "www", "web", "lite", "pro", "free", "official", "main", "core"
+    )
+
+    fun matches(
+        title: String,
+        url: String,
+        targetPackage: String?,
+        targetWebDomain: String?
+    ): Boolean {
+        val host = extractHost(url)
+        val domain = targetWebDomain?.let { extractHost(it) ?: it.lowercase().removePrefix("www.") }
+            ?.takeIf { it.isNotBlank() }
+
+        if (host != null && domain != null) {
+            if (host == domain || host.endsWith(".$domain") || domain.endsWith(".$host")) {
+                return true
+            }
+        }
+
+        val pkg = targetPackage?.lowercase()?.takeIf { it.isNotBlank() } ?: return false
+        val segments = pkg.split('.').filter { it.isNotBlank() }
+
+        if (host != null) {
+            val reversedHost = host.split('.').reversed()
+            if (segments.size >= reversedHost.size &&
+                segments.subList(0, reversedHost.size) == reversedHost
+            ) {
+                return true
+            }
+        }
+
+        val normalizedTitle = title.lowercase().filter { it.isLetterOrDigit() }
+        if (normalizedTitle.length >= 3) {
+            val meaningful = segments.filter { it !in GENERIC_SEGMENTS }
+            if (meaningful.any { it.filter { c -> c.isLetterOrDigit() } == normalizedTitle }) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /** Extrae el host de una URL o dominio suelto, sin "www." y en minúsculas. */
+    fun extractHost(raw: String): String? {
+        val trimmed = raw.trim().lowercase()
+        if (trimmed.isBlank()) return null
+        val withoutScheme = trimmed.substringAfter("://", trimmed)
+        val hostPort = withoutScheme.substringBefore('/').substringBefore('?')
+            .substringBefore('#').substringAfter('@')
+        val host = hostPort.substringBefore(':').removePrefix("www.").trim('.')
+        if (host.isBlank() || !host.contains('.') || host.any { it.isWhitespace() }) return null
+        return host
+    }
+}

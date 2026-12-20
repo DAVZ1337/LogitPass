@@ -17,6 +17,8 @@ import com.example.security.BiometricHelper
 import com.example.security.CryptoManager
 import com.example.security.PasswordGenerator
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -67,6 +69,11 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
     private val _editingCredential = MutableStateFlow<Credential?>(null)
+
+    // Auto-bloqueo: 5 minutos sin actividad o 1 minuto en segundo plano.
+    private var autoLockJob: Job? = null
+    private var backgroundedAtMillis: Long = 0L
+    private var clipboardClearJob: Job? = null
     val editingCredential: StateFlow<Credential?> = _editingCredential.asStateFlow()
 
     // Configuración del generador de contraseñas
@@ -140,14 +147,15 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), VaultStats())
 
     fun setupVault(name: String, masterPassword: String, enableBiometric: Boolean) {
-        val clean = masterPassword.trim()
-        if (clean.length < 4) {
-            _unlockError.value = "La contraseña maestra debe tener al menos 4 caracteres"
+        // Sin recortar espacios: la contraseña se guarda tal cual se escribe.
+        if (masterPassword.length < CryptoManager.MIN_MASTER_PASSWORD_LENGTH) {
+            _unlockError.value =
+                "La contraseña maestra debe tener al menos ${CryptoManager.MIN_MASTER_PASSWORD_LENGTH} caracteres"
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
             _isDerivingKey.value = true
-            val success = cryptoManager.setupVault(name, clean, enableBiometric)
+            val success = cryptoManager.setupVault(name, masterPassword, enableBiometric)
             withContext(Dispatchers.Main) {
                 _isDerivingKey.value = false
                 if (success) {
@@ -155,6 +163,11 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                     _isUnlocked.value = true
                     _unlockError.value = null
                     _currentScreen.value = Screen.VaultList
+                    scheduleAutoLock()
+                    if (enableBiometric && !cryptoManager.isBiometricEnabled) {
+                        _statusMessage.value =
+                            "Bóveda creada. Activa la biometría en Ajustes para terminar de configurarla"
+                    }
                 } else {
                     _unlockError.value = "Error al inicializar la bóveda"
                 }
@@ -163,18 +176,34 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun unlockWithPassword(masterPassword: String) {
-        val clean = masterPassword.trim()
         viewModelScope.launch(Dispatchers.IO) {
             _isDerivingKey.value = true
-            val success = cryptoManager.unlockWithPassword(clean)
+            var success = cryptoManager.unlockWithPassword(masterPassword)
+            var rotationPendingMessage: String? = null
+            if (success && cryptoManager.hasPendingRotation) {
+                // Rotación interrumpida: si las credenciales descifran con la
+                // clave actual, la rotación nunca llegó a la base de datos y el
+                // registro pendiente sobra. Si no descifran, la base de datos ya
+                // usa la contraseña nueva y hay que desbloquear con ella.
+                if (repository.credentialsDecryptableWithSessionKey()) {
+                    cryptoManager.clearPendingRotation()
+                } else {
+                    cryptoManager.lockVault()
+                    success = false
+                    rotationPendingMessage =
+                        "La contraseña maestra cambió: desbloquea con tu nueva contraseña"
+                }
+            }
             withContext(Dispatchers.Main) {
                 _isDerivingKey.value = false
                 if (success) {
                     _isUnlocked.value = true
                     _unlockError.value = null
                     _currentScreen.value = Screen.VaultList
+                    scheduleAutoLock()
                 } else {
-                    _unlockError.value = "Contraseña maestra incorrecta"
+                    _isUnlocked.value = false
+                    _unlockError.value = rotationPendingMessage ?: "Contraseña maestra incorrecta"
                 }
             }
         }
@@ -202,6 +231,13 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                     _isUnlocked.value = true
                     _unlockError.value = null
                     _currentScreen.value = Screen.VaultList
+                    scheduleAutoLock()
+                    if (!cryptoManager.isBiometricEnabled) {
+                        // La envoltura antigua no se pudo migrar o la clave
+                        // Keystore se invalidó: reactivar desde Ajustes.
+                        _statusMessage.value =
+                            "Biometría desactivada por seguridad: actívala de nuevo en Ajustes"
+                    }
                 } else {
                     _unlockError.value = "No se pudo autenticar con biometría"
                 }
@@ -210,10 +246,39 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun lockVault() {
+        autoLockJob?.cancel()
         cryptoManager.lockVault()
         _isUnlocked.value = false
         _currentScreen.value = Screen.VaultList
         _editingCredential.value = null
+    }
+
+    /** Llamar en cada interacción del usuario para reiniciar el auto-bloqueo. */
+    fun onUserActivity() {
+        if (_isUnlocked.value) scheduleAutoLock()
+    }
+
+    fun onAppBackgrounded() {
+        backgroundedAtMillis = System.currentTimeMillis()
+    }
+
+    fun onAppForegrounded() {
+        if (!_isUnlocked.value) return
+        val awayMillis = System.currentTimeMillis() - backgroundedAtMillis
+        if (backgroundedAtMillis > 0L && awayMillis > BACKGROUND_LOCK_MILLIS) {
+            lockVault()
+        } else {
+            scheduleAutoLock()
+        }
+        backgroundedAtMillis = 0L
+    }
+
+    private fun scheduleAutoLock() {
+        autoLockJob?.cancel()
+        autoLockJob = viewModelScope.launch {
+            delay(AUTO_LOCK_MILLIS)
+            if (_isUnlocked.value) lockVault()
+        }
     }
 
     fun clearUnlockError() {
@@ -291,7 +356,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         _generatedPassword.value = PasswordGenerator.generatePassword(_generatorConfig.value)
     }
 
-    fun generatePassphrase(words: Int = 4) {
+    fun generatePassphrase(words: Int = 6) {
         _generatedPassword.value = PasswordGenerator.generatePassphrase(wordCount = words)
     }
 
@@ -305,38 +370,116 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         }
         clipboard.setPrimaryClip(clip)
         _statusMessage.value = "$label copiado al portapapeles"
+
+        if (isSensitive) {
+            // Limpiar el portapapeles a los 30 segundos si sigue conteniendo
+            // exactamente lo copiado (no borrar algo copiado después).
+            clipboardClearJob?.cancel()
+            val appContext = context.applicationContext
+            clipboardClearJob = viewModelScope.launch {
+                delay(CLIPBOARD_CLEAR_MILLIS)
+                try {
+                    val manager = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    val current = manager.primaryClip
+                    val currentText = current?.takeIf { it.itemCount > 0 }
+                        ?.getItemAt(0)?.coerceToText(appContext)?.toString()
+                    if (currentText == text) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            manager.clearPrimaryClip()
+                        } else {
+                            manager.setPrimaryClip(ClipData.newPlainText("", ""))
+                        }
+                    }
+                } catch (e: Exception) {
+                    // Sin acceso al portapapeles en segundo plano: nada que limpiar.
+                }
+            }
+        }
     }
 
+    /**
+     * Cambia la contraseña maestra de forma segura:
+     * 1. Verifica la actual y deriva la nueva en IO (PBKDF2 nunca en el hilo UI).
+     * 2. Registra la configuración nueva como pendiente (recuperable si el
+     *    proceso muere a mitad).
+     * 3. Recifra la base de datos de forma estricta y atómica; si algo no
+     *    descifra, no se escribe nada y la bóveda queda como estaba.
+     * 4. Promueve la configuración nueva; si eso falla, se recifra de vuelta
+     *    y se restaura la configuración anterior.
+     * Devuelve false solo si la nueva contraseña no cumple el mínimo.
+     */
     fun changeMasterPassword(oldPass: String, newPass: String): Boolean {
-        val cleanNew = newPass.trim()
-        if (cleanNew.length < 6) {
-            _statusMessage.value = "La nueva contraseña debe tener al menos 6 caracteres"
+        if (newPass.length < CryptoManager.MIN_MASTER_PASSWORD_LENGTH) {
+            _statusMessage.value =
+                "La nueva contraseña debe tener al menos ${CryptoManager.MIN_MASTER_PASSWORD_LENGTH} caracteres"
             return false
         }
-        val oldClean = oldPass.trim()
-        val oldValid = cryptoManager.unlockWithPassword(oldClean)
-        if (!oldValid) {
-            _statusMessage.value = "Contraseña actual incorrecta"
-            return false
-        }
-
-        val oldKey = cryptoManager.getActiveSessionKey() ?: return false
 
         viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val (newKey, newSalt) = cryptoManager.deriveKeyFromPassword(cleanNew)
-                repository.reencryptAllCredentials(oldKey, newKey)
-                val updated = cryptoManager.updateVaultKey(newKey, newSalt)
+            val snapshot = cryptoManager.snapshotConfig()
+            val previousSessionKey = cryptoManager.getActiveSessionKey()
+
+            if (!cryptoManager.unlockWithPassword(oldPass)) {
                 withContext(Dispatchers.Main) {
-                    if (updated) {
-                        _statusMessage.value = "Contraseña maestra actualizada y credenciales recifradas"
+                    _statusMessage.value = "Contraseña actual incorrecta"
+                }
+                return@launch
+            }
+            val oldKey = cryptoManager.getActiveSessionKey()
+            if (oldKey == null) {
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = "Bóveda bloqueada"
+                }
+                return@launch
+            }
+
+            try {
+                val (newKey, newSalt) = cryptoManager.deriveKeyFromPassword(newPass)
+                if (!cryptoManager.writePendingRotation(newKey, newSalt)) {
+                    throw IllegalStateException("No se pudo preparar el cambio de contraseña")
+                }
+                repository.reencryptAllCredentials(oldKey, newKey)
+                if (!cryptoManager.updateVaultKey(newKey, newSalt)) {
+                    // La base de datos ya usa la clave nueva: revertir todo.
+                    try {
+                        repository.reencryptAllCredentials(newKey, oldKey)
+                        cryptoManager.restoreConfig(snapshot, oldKey)
+                    } catch (rollbackError: Exception) {
+                        // Queda el registro pendiente: desbloquear con la nueva
+                        // contraseña promueve la configuración y recupera la bóveda.
+                        cryptoManager.lockVault()
+                        withContext(Dispatchers.Main) {
+                            _isUnlocked.value = false
+                            _statusMessage.value =
+                                "Cambio interrumpido: desbloquea con tu nueva contraseña maestra"
+                        }
+                        return@launch
+                    }
+                    withContext(Dispatchers.Main) {
+                        _statusMessage.value =
+                            "No se pudo actualizar la contraseña; la bóveda no ha cambiado"
+                    }
+                    return@launch
+                }
+
+                withContext(Dispatchers.Main) {
+                    _isUnlocked.value = true
+                    scheduleAutoLock()
+                    _statusMessage.value = if (snapshot.biometricEnabled && !cryptoManager.isBiometricEnabled) {
+                        "Contraseña actualizada. Activa la biometría de nuevo en Ajustes"
                     } else {
-                        _statusMessage.value = "Error al actualizar la contraseña de la bóveda"
+                        "Contraseña maestra actualizada y credenciales recifradas"
                     }
                 }
             } catch (e: Exception) {
+                // Recifrado abortado antes de escribir: configuración intacta.
+                cryptoManager.clearPendingRotation()
+                if (previousSessionKey != null) {
+                    cryptoManager.setActiveSessionKey(previousSessionKey)
+                }
                 withContext(Dispatchers.Main) {
-                    _statusMessage.value = "Error al recifrar las credenciales: ${e.message}"
+                    _statusMessage.value =
+                        "No se pudo cambiar la contraseña; la bóveda no ha cambiado"
                 }
             }
         }
@@ -344,8 +487,16 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleBiometricSetting(enabled: Boolean) {
-        cryptoManager.setBiometricEnabled(enabled)
-        _statusMessage.value = if (enabled) "Desbloqueo biométrico activado" else "Desbloqueo biométrico desactivado"
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = cryptoManager.setBiometricEnabled(enabled)
+            withContext(Dispatchers.Main) {
+                _statusMessage.value = when {
+                    enabled && ok -> "Desbloqueo biométrico activado"
+                    enabled && !ok -> "No se pudo activar la biometría: autentícate e inténtalo de nuevo"
+                    else -> "Desbloqueo biométrico desactivado"
+                }
+            }
+        }
     }
 
     fun toggleDarkMode() {
@@ -356,5 +507,11 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearStatusMessage() {
         _statusMessage.value = null
+    }
+
+    companion object {
+        private const val AUTO_LOCK_MILLIS = 5 * 60 * 1000L
+        private const val BACKGROUND_LOCK_MILLIS = 60 * 1000L
+        private const val CLIPBOARD_CLEAR_MILLIS = 30 * 1000L
     }
 }

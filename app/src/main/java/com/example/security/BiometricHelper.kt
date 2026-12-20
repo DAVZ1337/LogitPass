@@ -14,8 +14,10 @@ object BiometricHelper {
     fun isBiometricAvailable(context: Context): Boolean {
         return try {
             val biometricManager = BiometricManager.from(context)
+            // Solo biometría fuerte o credencial del dispositivo: son las que
+            // autorizan la clave de Android Keystore que envuelve la clave
+            // maestra. La biometría débil no la autorizaría.
             val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                    BiometricManager.Authenticators.BIOMETRIC_WEAK or
                     BiometricManager.Authenticators.DEVICE_CREDENTIAL
             biometricManager.canAuthenticate(authenticators) == BiometricManager.BIOMETRIC_SUCCESS
         } catch (e: Exception) {
@@ -57,7 +59,6 @@ object BiometricHelper {
             .setSubtitle(subtitle)
             .setAllowedAuthenticators(
                 BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                        BiometricManager.Authenticators.BIOMETRIC_WEAK or
                         BiometricManager.Authenticators.DEVICE_CREDENTIAL
             )
             .build()

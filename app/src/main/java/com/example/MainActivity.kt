@@ -1,6 +1,7 @@
 package com.example
 
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.Crossfade
@@ -24,15 +25,22 @@ import com.example.ui.theme.LogitPassTheme
 
 class MainActivity : FragmentActivity() {
 
+    private var vaultViewModel: VaultViewModel? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        // Nota: FLAG_SECURE bloquea la captura de pantalla en emuladores y transmisiones remotas,
-        // provocando pantalla negra en el streaming emulator. Por eso se mantiene desactivado en este entorno.
+        // Bloquea capturas/grabación de pantalla y oculta la bóveda en la
+        // vista de aplicaciones recientes.
+        window.setFlags(
+            WindowManager.LayoutParams.FLAG_SECURE,
+            WindowManager.LayoutParams.FLAG_SECURE
+        )
 
         setContent {
             val viewModel: VaultViewModel = viewModel()
+            vaultViewModel = viewModel
             val isDarkMode by viewModel.isDarkMode.collectAsState()
 
             LogitPassTheme(darkTheme = isDarkMode) {
@@ -44,6 +52,21 @@ class MainActivity : FragmentActivity() {
                 }
             }
         }
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        vaultViewModel?.onUserActivity()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        vaultViewModel?.onAppBackgrounded()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        vaultViewModel?.onAppForegrounded()
     }
 }
 

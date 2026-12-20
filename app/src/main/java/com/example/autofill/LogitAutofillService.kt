@@ -96,23 +96,20 @@ class LogitAutofillService : AutofillService() {
                 if (cryptoManager.isUnlocked) {
                     val allCredentials = repository.getAllDecryptedCredentialsList()
 
-                    val targetDomain = parsed.targetWebDomain?.lowercase() ?: ""
-                    val targetPkg = parsed.targetPackage?.lowercase() ?: ""
-
-                    // Filtrar credenciales que coincidan con la app o el dominio web
+                    // Solo credenciales que coincidan de forma estricta con la
+                    // app o el dominio. Sin coincidencia no se sugiere ninguna
+                    // credencial: se ofrece abrir el selector para elegir a mano.
                     val matching = allCredentials.filter { item ->
-                        val combined = "${item.title} ${item.username} ${item.url}".lowercase()
-                        (targetDomain.isNotEmpty() && combined.contains(targetDomain)) ||
-                                (targetPkg.isNotEmpty() && (combined.contains(targetPkg) || targetPkg.contains(item.title.lowercase())))
+                        AutofillMatcher.matches(
+                            title = item.title,
+                            url = item.url,
+                            targetPackage = parsed.targetPackage,
+                            targetWebDomain = parsed.targetWebDomain
+                        )
                     }
 
-                    // Determinar cuántas sugerencias presentar (respetando maxSuggestionCount del teclado si aplica)
                     val maxAllowed = inlineRequest?.maxSuggestionCount ?: 3
-                    val toSuggest = if (matching.isNotEmpty()) {
-                        matching.take(maxAllowed.coerceAtLeast(1))
-                    } else {
-                        allCredentials.take(2.coerceAtMost(maxAllowed))
-                    }
+                    val toSuggest = matching.take(maxAllowed.coerceAtLeast(1))
 
                     for (item in toSuggest) {
                         val datasetBuilder = Dataset.Builder()
@@ -233,7 +230,6 @@ class LogitAutofillService : AutofillService() {
 
                 callback.onSuccess(responseBuilder.build())
             } catch (e: Exception) {
-                e.printStackTrace()
                 callback.onSuccess(null)
             }
         }
