@@ -1,5 +1,5 @@
 # 🔐 LogitPass
-[🌐WEB](https://logitpass.plazad418.workers.dev/)
+[🌐PAGINA WEB](https://logitpass.plazad418.workers.dev/)
 
 **Gestor de contraseñas de código abierto para Android.**
 
