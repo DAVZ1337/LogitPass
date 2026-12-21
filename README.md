@@ -1,5 +1,6 @@
 # 🔐 LogitPass
 🌐WEB: (https://logitpass.plazad418.workers.dev/)
+
 **Gestor de contraseñas de código abierto para Android.**
 
 LogitPass es un proyecto centrado en la privacidad, el almacenamiento local y la protección de credenciales. Su objetivo es ofrecer una forma sencilla de gestionar contraseñas desde Android, sin depender de una cuenta en la nube.
